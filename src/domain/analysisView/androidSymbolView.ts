@@ -1,6 +1,5 @@
 import { androidResultSchemas } from "../android/androidAnalysis.js";
 import type { JsonValue } from "../jsonValue.js";
-import { jsonValueByteLength } from "../jsonValueByteLength.js";
 import { err, ok } from "../result.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
@@ -19,6 +18,7 @@ import {
   invalidAnalysisViewSubject,
   invalidAnalysisView,
 } from "./analysisViewErrors.js";
+import { viewPageBytesWithDigest } from "./analysisViewPageBudget.js";
 import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import { evidenceSubjectTarget } from "../evidence.js";
 
@@ -26,14 +26,11 @@ import { evidenceSubjectTarget } from "../evidence.js";
 export const androidMethodSummarySchema =
   androidResultSchemas.inspect_android_method;
 const readMethod = createAnalysisViewResultReader(androidMethodSummarySchema);
-const DIGEST_BYTES = jsonValueByteLength({ view_digest: "0".repeat(64) }) - 1;
-const PROJECTION_BYTES = PAGE_BYTES - DIGEST_BYTES;
 
 const boundedSummary = <View extends { readonly parent_evidence_id: string }>(
   result: View,
 ) =>
-  jsonValueByteLength(result as unknown as JsonValue, PROJECTION_BYTES) >
-  PROJECTION_BYTES
+  viewPageBytesWithDigest(result as unknown as JsonValue) > PAGE_BYTES
     ? analysisViewPageTooLarge(
         result.parent_evidence_id,
         "The complete Android method summary exceeds the analysis-view byte budget. Read complete parent Evidence.",
@@ -68,7 +65,9 @@ export const projectAndroidSymbolSummary = (
     return invalidAnalysisViewSubject(
       "Android symbol summaries require the recorded APK subject identity.",
     );
-  const shared = {
+  const parsed = readMethod(parent);
+  if (!parsed.ok) return parsed;
+  return boundedSummary({
     kind: "summary" as const,
     view,
     parent_evidence_id: parent.evidenceId,
@@ -78,16 +77,6 @@ export const projectAndroidSymbolSummary = (
     limitations: boundedViewLimitations(parent),
     unknowns: [
       "Static class and method analysis does not establish runtime behavior or APK authenticity.",
-    ],
-  };
-  const parsed = readMethod(parent);
-  if (!parsed.ok) return parsed;
-  return boundedSummary({
-    ...shared,
-    parent_operation: "inspect_android_method" as const,
-    summary: parsed.value,
-    unknowns: [
-      ...shared.unknowns,
       ...(parsed.value.source === null
         ? [parsed.value.body_unavailable_reason]
         : []),
@@ -97,5 +86,7 @@ export const projectAndroidSymbolSummary = (
           ]
         : []),
     ],
+    parent_operation: "inspect_android_method" as const,
+    summary: parsed.value,
   });
 };

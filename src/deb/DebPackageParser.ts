@@ -1,3 +1,4 @@
+import { readArHeader, arInlineName, ArNameTable } from "../domain/arFormat.js";
 import { decodeUtf8PreservingBomOrNull } from "../domain/strictUtf8.js";
 import { ellipsisExcerpt } from "../domain/excerpt.js";
 import {
@@ -69,30 +70,6 @@ const memberNameTooLong = (length: number): DebPackageAllowanceFailure =>
     MAX_AR_MEMBER_NAME_BYTES,
     `ar member name of ${String(length)} bytes exceeds the ${String(MAX_AR_MEMBER_NAME_BYTES)}-byte name limit.`,
   );
-
-/** Resolves a GNU ar `/<offset>` reference against the `//` string table. */
-const gnuLongName = (
-  stringTable: string,
-  index: number,
-): string | DebPackageFormatFailure | DebPackageAllowanceFailure => {
-  if (index >= stringTable.length)
-    return new DebPackageFormatFailure(
-      "malformed",
-      `GNU ar long name offset ${String(index)} is outside the ${String(stringTable.length)}-byte string table.`,
-    );
-  const newline = stringTable.indexOf("\n", index);
-  let end = newline === -1 ? stringTable.length : newline;
-  if (end > index && stringTable[end - 1] === "/") end -= 1;
-  if (end - index > MAX_AR_MEMBER_NAME_BYTES)
-    return memberNameTooLong(end - index);
-  const name = trimField(stringTable.slice(index, end));
-  if (name === "")
-    return new DebPackageFormatFailure(
-      "malformed",
-      `GNU ar long name offset ${String(index)} names an empty string-table entry.`,
-    );
-  return name;
-};
 
 const XZ_MAGIC = Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
@@ -277,113 +254,110 @@ const parseArMembers = (bytes: Uint8Array, maxMembers: number): ArParse => {
       "File does not begin with Debian ar magic !<arch>\\n.",
     );
   const members: ParsedArMember[] = [];
+  const formatFailure = (
+    kind: "malformed" | "truncated",
+    detail: string,
+  ): ArParse => ({ members, error: new DebPackageFormatFailure(kind, detail) });
   let offset = AR_MAGIC.length;
-  let stringTable: string | null = null;
+  let stringTable: ArNameTable | undefined;
   while (offset < bytes.length) {
     if (offset + AR_HEADER > bytes.length) {
       if (isZeroBlock(bytes.subarray(offset))) break;
-      return {
-        members,
-        error: new DebPackageFormatFailure(
-          "truncated",
-          "ar member header extends past the end of the file.",
-        ),
-      };
+      return formatFailure(
+        "truncated",
+        "ar member header extends past the end of the file.",
+      );
     }
     const header = bytes.subarray(offset, offset + AR_HEADER);
-    if (header[58] !== 0x60 || header[59] !== 0x0a)
-      return {
-        members,
-        error: new DebPackageFormatFailure(
-          "malformed",
-          "ar member header is missing the `\\n terminator.",
-        ),
-      };
-    const rawName = ascii(header.subarray(0, 16));
-    const size = parseDecimal(trimField(ascii(header.subarray(48, 58))));
-    if (size === null)
-      return {
-        members,
-        error: new DebPackageFormatFailure(
-          "malformed",
-          "ar member size is not a decimal integer.",
-        ),
-      };
+    const parsed = readArHeader(header);
+    if (!parsed.ok)
+      return formatFailure("malformed", `Invalid ar ${parsed.error}.`);
+    const { name: descriptor, size } = parsed.value;
     let dataStart = offset + AR_HEADER;
-    let name = trimField(rawName);
     let dataSize = size;
-    if (name.startsWith("#1/")) {
-      const nameLength = Number(name.slice(3));
-      if (!Number.isInteger(nameLength) || nameLength < 0 || nameLength > size)
-        return {
-          members,
-          error: new DebPackageFormatFailure(
-            "malformed",
-            "BSD ar long name length is invalid.",
-          ),
-        };
+    let name: string;
+    if (descriptor.kind === "bsd-inline") {
+      const nameLength = descriptor.length;
+      if (nameLength > size)
+        return formatFailure(
+          "malformed",
+          "BSD ar long name length is invalid.",
+        );
       if (nameLength > MAX_AR_MEMBER_NAME_BYTES)
         return { members, error: memberNameTooLong(nameLength) };
-      if (dataStart + nameLength > bytes.length)
-        return {
-          members,
-          error: new DebPackageFormatFailure(
-            "truncated",
-            "BSD ar long name extends past the end of the file.",
-          ),
-        };
-      name = trimField(
-        ascii(bytes.subarray(dataStart, dataStart + nameLength)),
+      if (nameLength > bytes.length - dataStart)
+        return formatFailure(
+          "truncated",
+          "BSD ar long name extends past the end of the file.",
+        );
+      const raw = arInlineName(
+        Buffer.from(bytes.subarray(dataStart, dataStart + nameLength)),
       );
+      const decoded = raw === null ? null : decodeUtf8PreservingBomOrNull(raw);
+      if (decoded === null)
+        return formatFailure(
+          "malformed",
+          "BSD ar name is not valid UTF-8 or contains an interior NUL.",
+        );
+      name = decoded;
       dataStart += nameLength;
-      dataSize = size - nameLength;
-    } else if (name === "//") {
-      if (dataStart + size > bytes.length)
-        return {
-          members,
-          error: new DebPackageFormatFailure(
-            "truncated",
-            "GNU ar string table extends past the end of the file.",
-          ),
-        };
-      // The string table is a physical member: it is kept in the inventory
-      // and counted against max_ar_members like any other.
-      stringTable = ascii(bytes.subarray(dataStart, dataStart + size));
-    } else if (/^\/\d+$/u.test(name)) {
-      if (stringTable === null)
-        return {
-          members,
-          error: new DebPackageFormatFailure(
-            "malformed",
-            "GNU ar long name refers to a missing string table.",
-          ),
-        };
-      const resolved = gnuLongName(stringTable, Number(name.slice(1)));
-      if (typeof resolved !== "string") return { members, error: resolved };
-      name = resolved;
+      dataSize -= nameLength;
+    } else if (descriptor.kind === "gnu-table") {
+      if (size > bytes.length - dataStart)
+        return formatFailure(
+          "truncated",
+          "GNU ar string table extends past the end of the file.",
+        );
+      stringTable = new ArNameTable(
+        Buffer.from(bytes.subarray(dataStart, dataStart + size)),
+      );
+      name = "//";
+    } else if (descriptor.kind === "gnu-reference") {
+      if (stringTable === undefined)
+        return formatFailure(
+          "malformed",
+          "GNU ar long name refers to a missing string table.",
+        );
+      const resolved = stringTable.resolve(
+        descriptor.offset,
+        MAX_AR_MEMBER_NAME_BYTES,
+      );
+      if (!resolved.ok)
+        return resolved.error.kind === "limit"
+          ? { members, error: memberNameTooLong(resolved.error.required) }
+          : formatFailure("malformed", "Invalid GNU ar name reference.");
+      const decoded = decodeUtf8PreservingBomOrNull(resolved.value);
+      if (decoded === null || decoded.includes("\0"))
+        return formatFailure(
+          "malformed",
+          "GNU ar name is not valid UTF-8 or contains a NUL.",
+        );
+      name = decoded;
     } else {
-      name = name.replace(/\/$/u, "");
+      const decoded = decodeUtf8PreservingBomOrNull(
+        Buffer.from(descriptor.value, "latin1"),
+      );
+      if (decoded === null || decoded.includes("\0"))
+        return formatFailure(
+          "malformed",
+          "ar name is not valid UTF-8 or contains a NUL.",
+        );
+      name = decoded;
     }
     if (dataStart + dataSize > bytes.length)
-      return {
-        members,
-        error: new DebPackageFormatFailure(
-          "truncated",
-          `ar member ${name} declares ${String(dataSize)} bytes past the end of the file.`,
-        ),
-      };
+      return formatFailure(
+        "truncated",
+        `ar member ${name} declares ${String(dataSize)} bytes past the end of the file.`,
+      );
     // Alignment follows the stored member size: a BSD `#1/N` name is part of
     // the member, so the payload length alone can have the wrong parity.
     const memberEnd = offset + AR_HEADER + size;
     const nextOffset = memberEnd + (size % 2);
     if (nextOffset > bytes.length)
-      return {
-        members,
-        error: new DebPackageFormatFailure(
-          "truncated",
-          `ar member ${name} is missing its padding byte at the end of the file.`,
-        ),
-      };
+      return formatFailure(
+        "truncated",
+        `ar member ${name} is missing its padding byte at the end of the file.`,
+      );
     if (members.length >= maxMembers)
       return {
         members,
@@ -442,12 +416,10 @@ const parseTar = (
 ): TarParse => {
   const entries: DebTarEntry[] = [];
   const files = new Map<string, Uint8Array>();
+  const result = { entries, files, undecodableNames: 0 };
   let offset = 0;
-  let longname: string | null = null;
-  let longnameUndecodable = false;
-  let longlinkUndecodable = false;
-  let undecodableNames = 0;
-  let longlink: string | null = null;
+  let longname: ReturnType<typeof tarText> | undefined;
+  let longlink: ReturnType<typeof tarText> | undefined;
   // Only the PAX keys this reader uses are kept, so a run of headers with
   // fresh keys cannot grow or repeatedly copy an object.
   const pax: Partial<Record<(typeof PAX_KEYS)[number], string>> = {};
@@ -467,12 +439,10 @@ const parseTar = (
   let charged = bytes.length;
   while (offset + TAR_BLOCK_BYTES <= bytes.length) {
     const header = bytes.subarray(offset, offset + TAR_BLOCK_BYTES);
-    if (isZeroBlock(header)) return { entries, files, undecodableNames };
+    if (isZeroBlock(header)) return result;
     if (!tarHeaderChecksumMatches(header))
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: new DebPackageFormatFailure(
           "malformed",
           `tar header checksum failed in ${memberName} at offset ${String(offset)}.`,
@@ -483,9 +453,7 @@ const parseTar = (
     // extension blocks their size field does not count.
     if (typeFlag === TAR_TYPEFLAGS.gnuSparse)
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: sparseTarFailure(memberName, offset),
       };
     const extension =
@@ -501,9 +469,7 @@ const parseTar = (
       const parsedSize = paxId(pax.size);
       if (parsedSize === undefined)
         return {
-          entries,
-          files,
-          undecodableNames,
+          ...result,
           error: new DebPackageFormatFailure(
             "malformed",
             `PAX size record is not a decimal byte count in ${memberName} at offset ${String(offset)}.`,
@@ -513,9 +479,7 @@ const parseTar = (
     } else if (!extension && globalSize !== undefined) {
       if (globalSize === "invalid")
         return {
-          entries,
-          files,
-          undecodableNames,
+          ...result,
           error: new DebPackageFormatFailure(
             "malformed",
             `PAX size record is not a decimal byte count in ${memberName} at offset ${String(offset)}.`,
@@ -527,9 +491,7 @@ const parseTar = (
     }
     if (size === null)
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: new DebPackageFormatFailure(
           "malformed",
           `tar size field is unreadable in ${memberName} at offset ${String(offset)}.`,
@@ -544,16 +506,14 @@ const parseTar = (
     const rawName = tarText(header.subarray(0, 100));
     const headerName =
       prefix.text.length > 0 ? `${prefix.text}/${rawName.text}` : rawName.text;
-    const rawPath = pax.path ?? globalPax.path ?? longname ?? headerName;
+    const rawPath = pax.path ?? globalPax.path ?? longname?.text ?? headerName;
     const storedSize = extension
       ? size
       : tarStoredDataBytes(typeFlag, rawPath, size);
     const dataStart = offset + TAR_BLOCK_BYTES;
     if (dataStart + storedSize > bytes.length)
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: new DebPackageFormatFailure(
           "truncated",
           `tar member in ${memberName} extends past the end of the archive.`,
@@ -564,9 +524,7 @@ const parseTar = (
       extensionHeaders += 1;
       if (extensionHeaders > MAX_TAR_EXTENSION_HEADERS)
         return {
-          entries,
-          files,
-          undecodableNames,
+          ...result,
           error: new DebPackageAllowanceFailure(
             "tar_extension_headers",
             MAX_TAR_EXTENSION_HEADERS,
@@ -574,17 +532,13 @@ const parseTar = (
           ),
         };
     }
-    if (typeFlag === TAR_TYPEFLAGS.gnuLongName) {
+    if (
+      typeFlag === TAR_TYPEFLAGS.gnuLongName ||
+      typeFlag === TAR_TYPEFLAGS.gnuLongLink
+    ) {
       const decoded = tarText(payload);
-      longname = decoded.text;
-      longnameUndecodable = decoded.undecodable;
-      offset = dataStart + tarPaddedSize(size);
-      continue;
-    }
-    if (typeFlag === TAR_TYPEFLAGS.gnuLongLink) {
-      const decoded = tarText(payload);
-      longlink = decoded.text;
-      longlinkUndecodable = decoded.undecodable;
+      if (typeFlag === TAR_TYPEFLAGS.gnuLongName) longname = decoded;
+      else longlink = decoded;
       offset = dataStart + tarPaddedSize(size);
       continue;
     }
@@ -608,9 +562,7 @@ const parseTar = (
       });
       if (paxError !== undefined)
         return {
-          entries,
-          files,
-          undecodableNames,
+          ...result,
           error: new DebPackageFormatFailure(
             "malformed",
             `PAX extended header in ${memberName} at offset ${String(offset)} has an unreadable record at byte ${String(paxError.offset)}.`,
@@ -620,9 +572,7 @@ const parseTar = (
       // segments, so its name, size and bytes would all be wrong as a file.
       if (sparse)
         return {
-          entries,
-          files,
-          undecodableNames,
+          ...result,
           error: sparseTarFailure(memberName, offset),
         };
       const isGlobal = typeFlag === TAR_TYPEFLAGS.paxGlobal;
@@ -657,9 +607,7 @@ const parseTar = (
     }
     if (entries.length >= maxEntries)
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: new DebPackageCapacityFailure(
           memberName.startsWith("control")
             ? "max_control_entries"
@@ -674,9 +622,7 @@ const parseTar = (
     }
     if (charged > byteBudget.maximum)
       return {
-        entries,
-        files,
-        undecodableNames,
+        ...result,
         error: new DebPackageCapacityFailure(
           byteBudget.resource,
           byteBudget.maximum,
@@ -688,23 +634,22 @@ const parseTar = (
       pax[key as keyof typeof pax] !== undefined
         ? paxUndecodable.has(key)
         : globalUndecodable.has(key);
-    const path = logicalTarPath(fileFields.path ?? longname ?? headerName);
+    const path = logicalTarPath(
+      fileFields.path ?? longname?.text ?? headerName,
+    );
     const headerLink = tarText(header.subarray(157, 257));
-    const linkText = fileFields.linkpath ?? longlink ?? headerLink.text;
+    const linkText = fileFields.linkpath ?? longlink?.text ?? headerLink.text;
     const link = linkText.length === 0 ? null : linkText;
     const nameUndecodable =
       fileFields.path !== undefined
         ? undecodableField("path")
-        : longname === null
-          ? rawName.undecodable || prefix.undecodable
-          : longnameUndecodable;
+        : (longname?.undecodable ??
+          (rawName.undecodable || prefix.undecodable));
     const linkUndecodable =
       fileFields.linkpath !== undefined
         ? undecodableField("linkpath")
-        : longlink === null
-          ? headerLink.undecodable
-          : longlinkUndecodable;
-    if (nameUndecodable || linkUndecodable) undecodableNames += 1;
+        : (longlink?.undecodable ?? headerLink.undecodable);
+    if (nameUndecodable || linkUndecodable) result.undecodableNames += 1;
     const mode = nonNegativeTarNumber(header.subarray(100, 108));
     // PAX owner records override the fixed fields, which can hold shortened
     // or fallback values.
@@ -736,10 +681,8 @@ const parseTar = (
       link_target: type === "symlink" || type === "hardlink" ? link : null,
     });
     if (type === "file") files.set(path.length === 0 ? "." : path, payload);
-    longname = null;
-    longlink = null;
-    longnameUndecodable = false;
-    longlinkUndecodable = false;
+    longname = undefined;
+    longlink = undefined;
     for (const key of PAX_KEYS) delete pax[key];
     extensionHeaders = 0;
     paxUndecodable.clear();
@@ -749,15 +692,13 @@ const parseTar = (
   // boundary; a partial header or missing member padding means it was cut off.
   if (offset !== bytes.length)
     return {
-      entries,
-      files,
-      undecodableNames,
+      ...result,
       error: new DebPackageFormatFailure(
         "truncated",
         `${memberName} ends inside a tar block at offset ${String(Math.min(offset, bytes.length))}.`,
       ),
     };
-  return { entries, files, undecodableNames };
+  return result;
 };
 
 const detectCompression = (
@@ -940,18 +881,24 @@ const parseControl = (
   const fields = text === null ? undefined : deb822Paragraphs(text, 1)[0];
   const textField = (name: string): string | null =>
     nonempty(fields?.get(name));
+  const addControlIssue = (field: string, detail: string): void => {
+    issues.push({
+      kind: "malformed",
+      member: "control.tar",
+      field,
+      detail,
+      offset: null,
+    });
+  };
   const versionText = textField("version");
   let version: DebControl["version"] = null;
   if (versionText !== null) {
     const parsed = parseDebianVersion(versionText);
     if (parsed.upstream.length === 0 || parsed.revision === "")
-      issues.push({
-        kind: "malformed",
-        member: "control.tar",
-        field: "Version",
-        detail: "Version has an empty upstream version or Debian revision.",
-        offset: null,
-      });
+      addControlIssue(
+        "Version",
+        "Version has an empty upstream version or Debian revision.",
+      );
     else version = parsed;
   }
   const installedText = textField("installed-size");
@@ -959,13 +906,10 @@ const parseControl = (
   if (installedText !== null) {
     const parsed = parseDecimal(installedText);
     if (parsed === null)
-      issues.push({
-        kind: "malformed",
-        member: "control.tar",
-        field: "Installed-Size",
-        detail: "Installed-Size is not a non-negative integer.",
-        offset: null,
-      });
+      addControlIssue(
+        "Installed-Size",
+        "Installed-Size is not a non-negative integer.",
+      );
     else installed_size = parsed;
   }
   const essentialText = textField("essential");
@@ -974,14 +918,7 @@ const parseControl = (
     const lowered = essentialText.toLowerCase();
     if (lowered === "yes") essential = true;
     else if (lowered === "no") essential = false;
-    else
-      issues.push({
-        kind: "malformed",
-        member: "control.tar",
-        field: "Essential",
-        detail: "Essential is not yes or no.",
-        offset: null,
-      });
+    else addControlIssue("Essential", "Essential is not yes or no.");
   }
   const description = textField("description");
   const descriptionNewline =
@@ -1023,17 +960,10 @@ const parseControl = (
       if (parsed.firstUnread !== null) {
         const name = DEB_CONTROL_RELATIONSHIP_NAMES[field];
         const first = ellipsisExcerpt(parsed.firstUnread, 120);
-        issues.push({
-          kind: "malformed",
-          member: "control.tar",
-          field: name,
-          detail: unreadableRelationshipsDetail(
-            name,
-            parsed.unreadCount,
-            first,
-          ),
-          offset: null,
-        });
+        addControlIssue(
+          name,
+          unreadableRelationshipsDetail(name, parsed.unreadCount, first),
+        );
       }
       return [field, parsed.groups];
     }),
@@ -1047,13 +977,7 @@ const parseControl = (
       : [{ name, interpreter: interpreterLine(bytes), bytes: bytes.length }];
   });
   if (bytes !== undefined && text === null)
-    issues.push({
-      kind: "malformed",
-      member: "control.tar",
-      field: "control",
-      detail: "control is not valid UTF-8.",
-      offset: null,
-    });
+    addControlIssue("control", "control is not valid UTF-8.");
   const redactedHomepage = redactRecordedTransportUrl(textField("homepage"));
   if (redactedHomepage.url_credentials_redacted)
     limitations.push(
@@ -1176,42 +1100,6 @@ const attachPartial = (cause: unknown, partial: DebPackage): never => {
   throw cause;
 };
 
-const draftReport = (fields: {
-  readonly artifact: DebPackage["artifact"];
-  readonly members: readonly DebArMember[];
-  readonly extra_member_names: readonly string[];
-  readonly format_version: string | null;
-  readonly control: DebControl | null;
-  readonly data_entries: readonly DebTarEntry[];
-  readonly md5sums_cross_check: DebPackage["md5sums_cross_check"];
-  readonly issues: readonly DebPackageIssue[];
-  readonly control_entries: number;
-  readonly examined_control_bytes: number;
-  readonly examined_data_bytes: number;
-  readonly limitations: readonly string[];
-}): DebPackage => ({
-  artifact: fields.artifact,
-  ar: {
-    magic: "!<arch>\n",
-    format_version: fields.format_version,
-    members: [...fields.members],
-    extra_member_names: [...fields.extra_member_names],
-  },
-  control: fields.control,
-  data_entries: [...fields.data_entries],
-  md5sums_cross_check: fields.md5sums_cross_check,
-  issues: [...fields.issues],
-  coverage: {
-    status: "partial",
-    ar_members: fields.members.length,
-    control_entries: fields.control_entries,
-    data_entries: fields.data_entries.length,
-    examined_control_bytes: fields.examined_control_bytes,
-    examined_data_bytes: fields.examined_data_bytes,
-  },
-  limitations: [...fields.limitations],
-});
-
 /** Decode one Debian .deb into typed Evidence facts. */
 export const parseDebPackage = async (
   bytes: Uint8Array,
@@ -1230,22 +1118,19 @@ export const parseDebPackage = async (
   );
   // Only the first debian-binary, control, and data member is read; a later
   // member with the same role is left unread and flagged as extra.
-  const seenRoles = new Set<DebArMember["role"]>();
-  const repeated_member_names: string[] = [];
+  const firstMembers = new Map<ParsedArMember["role"], ParsedArMember>();
   const extra_member_names: string[] = [];
-  for (const member of members) {
-    if (member.role === "unknown") {
+  const limitations: string[] = [...BASE_LIMITATIONS];
+  for (const member of arMembers) {
+    if (member.role === "unknown") extra_member_names.push(member.name);
+    else if (firstMembers.has(member.role)) {
       extra_member_names.push(member.name);
-    } else if (!seenRoles.has(member.role)) {
-      seenRoles.add(member.role);
-    } else {
-      repeated_member_names.push(member.name);
-      extra_member_names.push(member.name);
-    }
+      limitations.push(
+        `ar member ${member.name} repeats an earlier member's role and was not read.`,
+      );
+    } else firstMembers.set(member.role, member);
   }
-  const debianBinary = arMembers.find(
-    (member) => member.role === "debian-binary",
-  );
+  const debianBinary = firstMembers.get("debian-binary");
   const format_version =
     debianBinary === undefined
       ? null
@@ -1263,29 +1148,41 @@ export const parseDebPackage = async (
   let dataTar: TarParse | null = null;
   let examined_control_bytes = 0;
   let examined_data_bytes = 0;
-  const controlMember = arMembers.find((member) => member.role === "control");
-  const dataMember = arMembers.find((member) => member.role === "data");
-  const limitations: string[] = [...BASE_LIMITATIONS];
-  for (const name of repeated_member_names)
-    limitations.push(
-      `ar member ${name} repeats an earlier member's role and was not read.`,
-    );
-  const snapshot = (): DebPackage =>
-    draftReport({
+  const controlMember = firstMembers.get("control");
+  const dataMember = firstMembers.get("data");
+  const report = (
+    finalStatus?: DebPackage["coverage"]["status"],
+    md5sumsCrossCheck: DebPackage["md5sums_cross_check"] = null,
+  ): DebPackage => {
+    const dataEntries = dataTar?.entries ?? [];
+    const controlEntries = controlTar?.entries.length ?? 0;
+    const snapshot = finalStatus === undefined;
+    return {
       artifact,
-      members,
-      extra_member_names,
-      format_version,
+      ar: {
+        magic: "!<arch>\n",
+        format_version,
+        members: snapshot ? [...members] : members,
+        extra_member_names: snapshot
+          ? [...extra_member_names]
+          : extra_member_names,
+      },
       control,
-      data_entries: dataTar?.entries ?? [],
-      md5sums_cross_check: null,
-      issues,
-      control_entries: controlTar?.entries.length ?? 0,
-      examined_control_bytes,
-      examined_data_bytes,
-      limitations,
-    });
-  if (parsedAr.error !== undefined) attachPartial(parsedAr.error, snapshot());
+      data_entries: snapshot ? [...dataEntries] : dataEntries,
+      md5sums_cross_check: md5sumsCrossCheck,
+      issues: snapshot ? [...issues] : issues,
+      coverage: {
+        status: finalStatus ?? "partial",
+        ar_members: members.length,
+        control_entries: controlEntries,
+        data_entries: dataEntries.length,
+        examined_control_bytes,
+        examined_data_bytes,
+      },
+      limitations: snapshot ? [...limitations] : limitations,
+    };
+  };
+  if (parsedAr.error !== undefined) attachPartial(parsedAr.error, report());
   try {
     if (controlMember !== undefined) {
       const expanded = await expandArchive(
@@ -1307,7 +1204,7 @@ export const parseDebPackage = async (
         md5sumsText = parsedControl.md5sumsText;
       }
       if (controlTar.error !== undefined)
-        attachPartial(controlTar.error, snapshot());
+        attachPartial(controlTar.error, report());
     }
     if (dataMember !== undefined) {
       const expanded = await expandArchive(
@@ -1320,10 +1217,10 @@ export const parseDebPackage = async (
         resource: "max_data_bytes",
         maximum: input.max_data_bytes,
       });
-      if (dataTar.error !== undefined) attachPartial(dataTar.error, snapshot());
+      if (dataTar.error !== undefined) attachPartial(dataTar.error, report());
     }
   } catch (cause: unknown) {
-    attachPartial(cause, snapshot());
+    attachPartial(cause, report());
   }
   let md5sums_cross_check: DebPackage["md5sums_cross_check"] = null;
   if (control !== null && control.md5sums.present && md5sumsText === null)
@@ -1399,26 +1296,5 @@ export const parseDebPackage = async (
     dataMember !== undefined
       ? "complete"
       : "partial";
-  return {
-    artifact,
-    ar: {
-      magic: "!<arch>\n",
-      format_version,
-      members,
-      extra_member_names,
-    },
-    control,
-    data_entries: dataTar?.entries ?? [],
-    md5sums_cross_check,
-    issues,
-    coverage: {
-      status,
-      ar_members: members.length,
-      control_entries: controlTar?.entries.length ?? 0,
-      data_entries: dataTar?.entries.length ?? 0,
-      examined_control_bytes,
-      examined_data_bytes,
-    },
-    limitations,
-  };
+  return report(status, md5sums_cross_check);
 };
