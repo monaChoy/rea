@@ -35,14 +35,16 @@ chunk it was found in, its byte offset inside that 64 KiB chunk, the
 timestamp (`header_timestamp`) with all seven fractional digits, and the
 byte extent the record declares. Each chunk reports its position in the file
 as `chunk_number`, the event numbers and timestamps of its first and last
-record, and whether its header checksum matched. When a damaged record ends
+record, and whether its header checksum (`checksum`) and record-data checksum
+(`record_data_checksum`) matched. Older saved reports omit `record_data_checksum`. When a damaged record ends
 the walk inside a chunk, the records after that point were never examined, so
 the chunk's `last_event_record_id` and `last_timestamp_ms` are `null` rather
 than the last record that was listed.
 
-The channel, provider, event ID, level, `EventData` values and user identifiers
-live inside the embedded event XML, which every listed record's document is
-read for. Each event reports `channel`, `provider_name`, `provider_guid`,
+REA inventories record headers and decodes embedded XML when the record
+contains serialized text. Ordinary Windows records contain BinXML token
+streams, which REA reports as `xml_problem: "binary-xml"`. For decoded text,
+each event reports `channel`, `provider_name`, `provider_guid`,
 `xml_event_id`, `version`, `level`, `task`, `opcode`, `keywords`,
 `event_timestamp` (`TimeCreated/@SystemTime`), `computer`, `xml_record_id`,
 `activity_id`, `related_activity_id`, `process_id`, `thread_id`, `user_id`
@@ -62,16 +64,12 @@ listed record's document was read. REA reads `EventData` values as text.
 It does not resolve event templates, substitution arrays or per-record
 checksums.
 
-An ordinary Windows record's payload is a BinXML token stream, not serialized
-XML, so its document is reported as `xml_problem: "binary-xml"` — unsupported
-here, distinct from `not-utf8`, which names a payload that is neither text nor
-a token stream. A record's XML that would project more than 8,192
-document-tree nodes (nodes, not records) is reported as `xml_problem:
-"node-limit"` with `xml_node_limit: { maximum, required }`, carrying the ceiling
-and the count that reached it; `source_coverage.xml_projection_limit` says
-whether the ceiling refused any listed record. Handling the ceiling is the
-record's own `Data` shape, not `max_records`, which pages records rather than
-bounding one record's nodes.
+`xml_problem: "not-utf8"` identifies a payload that REA cannot decode as text
+or recognize as BinXML. The XML projection allows up to 8,192 document nodes per
+record. A record above that limit reports `xml_problem: "node-limit"` and
+`xml_node_limit: { maximum, required }`. Check
+`source_coverage.xml_projection_limit` for the page result. `max_records`
+controls the number of records returned per page.
 
 ## Interpret a decoded document with no payload values
 
@@ -138,8 +136,9 @@ That page reports `source_coverage.event_xml: "decoded"` and zero
 the whole log, start at offset 0 and sum `summary.events_without_xml` across
 the pages reached by following `page.next_offset`.
 
-Each page is separate Evidence, because `offset` and `max_records` are part
-of the request.
+Each page is separate Evidence. Use a stable copy of the log and compare the
+artifact SHA-256 before combining pages or summing counts. Equal paths and
+page totals can describe different file contents.
 
 ## Sources and coverage
 
@@ -160,7 +159,11 @@ identifier disagrees with the identifier in that record makes it `partial`, and
 each cause appears in `diagnostics`. Records left out by `offset` or
 `max_records` were examined and do not make it `partial`.
 
-File and chunk header checksums are checked when enabled. A stored file-header
+File and chunk header checksums are checked when enabled. REA also compares the
+CRC32 of each chunk’s declared record-data region with the value in its header
+when the check is enabled and the stated bounds are valid. A mismatch reports
+`record-data-checksum-mismatch` for that chunk and leaves readable records
+listed. This check covers the region as a whole. A stored file-header
 checksum that does not match its first 120 bytes, a dirty flag (the log was not
 cleanly closed, so its chunk count and tail records may be stale), first and last
 chunk numbers that do not span the declared chunk count, and, on a clean walk
@@ -190,7 +193,9 @@ separately. Logs exported with `wevtutil epl` keep zero-filled slots after the
 declared chunks; those slots are unused space and do not affect coverage. Any
 other disagreement, including a nonzero slot after the declared chunks, is
 partial coverage; readable chunks are still inventoried. Both endpoint identifiers are checked after a complete chunk walk,
-and each record must carry a matching trailing size. Child identifiers include
+and each record must carry a matching trailing size. A chunk without records can
+state 0 or the all-ones value that Windows writes; any other identifier there is
+a mismatch. Child identifiers include
 the source digest, so identical paths or positions do not conflate different logs.
 
 The chunk's last-record offset bounds the last record's start. The free-space
@@ -264,8 +269,9 @@ Here it is `20000`. Repeat with `--offset 20000` and
 `--evidence_output "$PWD/page-20000.json"`. Continue until `next_offset` is
 `null`. Reusing an existing output path is refused.
 
-The reply includes counts, artifact identity, source coverage and the ID and
-digest of the complete parent Evidence for that call. The bundle retains the
+Compare `summary.normalized_result.artifact.sha256` on every page before
+combining pages. The reply also includes counts, source coverage and the ID
+and digest of the complete parent Evidence for that call. The bundle retains the
 parent with its diagnostics. Both parents report a `page.total` of 33,227.
 Their `events` arrays contain 20,000 and 13,227 records respectively.
 Check `source_coverage` separately for parse gaps. Even

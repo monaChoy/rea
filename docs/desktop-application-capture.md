@@ -417,8 +417,11 @@ these facts are kept.
 
 Snaps, flatpaks and
 AppImages are recognised from their paths, and flatpaks also from a
-`flatpak run` launch, whose application id is the first operand after
-flatpak's options and their values. Electron applications are marked by
+`flatpak run` launch. REA reads the application ID from the first operand
+after Flatpak's options and their values. For example,
+`app/org.example.Notes/x86_64/stable` identifies `org.example.Notes`.
+An explicit `runtime/` reference supplies no application ID.
+Electron applications are marked by
 the fuse sentinel in their binary or a `resources/app.asar` beside it. State
 directories are the XDG config, data, state and cache folders and the
 dot-folder named after the package, the executable, the desktop entry's full
@@ -490,9 +493,10 @@ existing directory completely; differences under a directory that could not be
 listed, or that a truncated walk did not reach, are counted as unconfirmed
 instead. A walk does not enter a directory on another filesystem than its
 root, such as an NFS, sshfs or other FUSE mount under the home directory; the
-limitations list each such mount point. The
-baseline retains every file under the content roots; later checkpoints retain
-every changed file. A change records the file's type, size, mode,
+limitations list each such mount point. At baseline, REA selects observed
+regular files under the content roots for retention. Later checkpoints select
+observed regular-file versions that changed. A deleted file has no new version
+to retain. A change records the file's type, size, mode,
 modification time and, when known, the SHA-256 of its content before and
 after, plus whether it lies in a state directory and whether the application
 held it open. A file is retained only if it is still the version the walk
@@ -518,9 +522,13 @@ walk or a missing window.
 
 ## What the capture does not establish
 
-Changes are found by comparing walks, using each path's size, modification
-time, inode and mode, so a change undone between two checkpoints is not seen
-and a rewrite that keeps all four is missed. A change is not attributed to the
+Changes are found by comparing walks. Replacing a directory at the same path
+with a different inode or changing its mode adds a `modified` entry to the
+checkpoint. Directory size and modification time can change as children
+come and go, so the comparison ignores those two fields for directories.
+For other paths it compares size, modification time, inode and mode.
+A change undone between two checkpoints or a rewrite that keeps all four
+fields is missed. A change is not attributed to the
 process that made it: other desktop services write under the home directory
 too, such as the dconf database, the window manager's settings and GTK's
 recently used list. The markers for state directories and open files are
